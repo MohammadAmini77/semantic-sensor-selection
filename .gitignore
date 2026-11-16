@@ -1,0 +1,11 @@
+__pycache__/
+.venv/
+.env*
+data/
+datasets/
+checkpoints/
+results/
+runs/
+*.pt
+*.pth
+*.ckpt
