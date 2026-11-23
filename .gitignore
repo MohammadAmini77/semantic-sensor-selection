@@ -5,6 +5,7 @@ data/
 datasets/
 checkpoints/
 results/
+not_in_git/
 runs/
 *.pt
 *.pth

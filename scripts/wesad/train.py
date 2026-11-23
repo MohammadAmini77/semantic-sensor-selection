@@ -9,18 +9,14 @@ from torch.utils.data import Dataset, DataLoader
 from scipy.signal import resample_poly
 
 ROOT = Path(__file__).resolve().parents[2]
-SECONDS = 30
-SENSORS = {
-    "chest_ACC": (700, 50),
-    "chest_ECG": (700, 200),
-    "chest_EDA": (700, 10),
-    "chest_EMG": (700, 200),
-    "chest_Resp": (700, 25),
-    "chest_Temp": (700, 4),
-    "wrist_ACC": (32, 32),
-    "wrist_BVP": (64, 64),
-    "wrist_EDA": (4, 4),
-    "wrist_TEMP": (4, 4),
+NATIVE = {
+    "chest_ACC": 700, "chest_ECG": 700, "chest_EDA": 700,
+    "chest_EMG": 700, "chest_Resp": 700, "chest_Temp": 700,
+    "wrist_ACC": 32, "wrist_BVP": 64, "wrist_EDA": 4, "wrist_TEMP": 4,
+}
+REDUCED = {
+    "chest_ACC": 50, "chest_ECG": 200, "chest_EDA": 10,
+    "chest_EMG": 200, "chest_Resp": 25, "chest_Temp": 4,
 }
 CLASSES = ["baseline", "stress", "amusement", "meditation"]
 
@@ -199,12 +195,22 @@ def evaluate(model, loader, device):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--norm", choices=["absolute", "causal"], default="causal")
+    parser.add_argument("--seconds", type=int, default=30)
+    parser.add_argument("--rate", choices=["reduced", "full"], default="reduced")
+    parser.add_argument("--override", nargs="*", default=[], metavar="SENSOR=HZ")
     args = parser.parse_args()
-    out = ROOT / "checkpoints" / f"wesad_features_cv30_{args.norm}"
+    seconds = args.seconds
+    rates = {} if args.rate == "full" else dict(REDUCED)
+    rates.update({k: int(v) for k, v in (o.split("=") for o in args.override)})
+    sensors = {n: (hz, rates.get(n, hz)) for n, hz in NATIVE.items()}
+    tag = ("" if args.rate == "reduced" else "_full") + "".join(
+        "_" + o.replace("_", "").replace("=", "").lower() for o in args.override
+    )
+    out = ROOT / "checkpoints" / f"wesad_features_cv{seconds}{tag}_{args.norm}"
     out.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(4)
     files = sorted(
-        (ROOT / "data" / "WESAD" / "windows30").glob("S*.npz"),
+        (ROOT / "data" / "WESAD" / f"windows{seconds}").glob("S*.npz"),
         key=lambda p: int(p.stem[1:]),
     )
     if len(files) != 15:
@@ -214,11 +220,11 @@ def main():
     for path in files:
         extracted = []
         with np.load(path) as data:
-            if not np.all(np.diff(data["start_seconds"]) == SECONDS):
+            if not np.all(np.diff(data["start_seconds"]) == seconds):
                 raise ValueError(f"Nonconsecutive windows: {path.stem}")
-            for name, (native, rate) in SENSORS.items():
+            for name, (native, rate) in sensors.items():
                 signal = data[name]
-                if signal.shape[1] != SECONDS * native or not np.isfinite(signal).all():
+                if signal.shape[1] != seconds * native or not np.isfinite(signal).all():
                     raise ValueError(f"Invalid signal: {path.stem}/{name}")
                 parts = []
                 for i in range(0, len(signal), 16):
@@ -336,12 +342,12 @@ def main():
                     "dimensions": dimensions,
                     "scalers": scalers,
                     "splits": splits,
-                    "sensors": list(SENSORS),
-                    "rates": [rate for _, rate in SENSORS.values()],
+                    "sensors": list(sensors),
+                    "rates": [rate for _, rate in sensors.values()],
                     "classes": CLASSES,
                     "epoch": epoch,
                     "seed": 42 + fold,
-                    "window_seconds": SECONDS,
+                    "window_seconds": seconds,
                     "context_windows": 4,
                     "normalization": args.norm,
                 }, folder / "best_model.pt")
