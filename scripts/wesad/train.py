@@ -198,6 +198,8 @@ def main():
     parser.add_argument("--seconds", type=int, default=30)
     parser.add_argument("--rate", choices=["reduced", "full"], default="reduced")
     parser.add_argument("--override", nargs="*", default=[], metavar="SENSOR=HZ")
+    parser.add_argument("--inner", type=int, default=0, help="cross-fitting: also train this many inner classifiers per fold")
+    parser.add_argument("--inner-only", action="store_true", help="train only the inner classifiers")
     args = parser.parse_args()
     seconds = args.seconds
     rates = {} if args.rate == "full" else dict(REDUCED)
@@ -250,12 +252,16 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     participants = []
 
-    for fold in range(5):
-        torch.manual_seed(42 + fold)
-        np.random.seed(42 + fold)
-        rng = np.random.default_rng(43 + fold)
-        folder = out / f"fold_{fold + 1}"
-        folder.mkdir(exist_ok=True)
+    jobs = [] if args.inner_only else [(fold, None) for fold in range(5)]
+    jobs += [(fold, j) for fold in range(5) for j in range(args.inner)]
+
+    for fold, inner in jobs:
+        seed = 42 + fold + (0 if inner is None else 100 * (inner + 1))
+        torch.manual_seed(seed)
+        np.random.seed(seed)
+        rng = np.random.default_rng(seed + 1)
+        folder = out / f"fold_{fold + 1}" / ("" if inner is None else f"inner_{inner}")
+        folder.mkdir(parents=True, exist_ok=True)
         splits = {
             "test": groups[fold],
             "validation": groups[(fold + 1) % 5],
@@ -264,6 +270,10 @@ def main():
                 if j not in {fold, (fold + 1) % 5} for s in group
             ],
         }
+        if inner is not None:
+            held = np.array_split(splits["train"], args.inner)[inner].tolist()
+            splits = {"test": held, "validation": splits["validation"],
+                      "train": [s for s in splits["train"] if s not in held]}
         print(f"\nFold {fold + 1}\n{json.dumps(splits, indent=2)}", flush=True)
         records = {
             s: {"x": [], "y": r["y"], "valid": r["valid"]}
@@ -346,7 +356,7 @@ def main():
                     "rates": [rate for _, rate in sensors.values()],
                     "classes": CLASSES,
                     "epoch": epoch,
-                    "seed": 42 + fold,
+                    "seed": seed,
                     "window_seconds": seconds,
                     "context_windows": 4,
                     "normalization": args.norm,
@@ -365,7 +375,7 @@ def main():
             for split, loader in loaders.items()
         }
         (folder / "metrics.json").write_text(json.dumps(results, indent=2))
-        for subject in splits["test"]:
+        for subject in (splits["test"] if inner is None else []):
             loader = DataLoader(Windows(records, [subject]), batch_size=64)
             participants.append({
                 "subject": subject, "fold": fold + 1,
@@ -373,6 +383,8 @@ def main():
             })
         print(f"Fold {fold + 1} test: {json.dumps(results['test'])}", flush=True)
 
+    if not participants:
+        return
     matrix = np.sum([r["confusion_matrix"] for r in participants], axis=0)
     tp = matrix.diagonal()
     summary = {

@@ -4,7 +4,8 @@ For every delta the greedy history-only policy (checkpoints/.../delta_x/fold_k/b
 participants of every fold (pooled over folds), and so is the all-on policy. Reported per delta:
   accuracy      selector, all-on, and the paired difference (pp) with a participant bootstrap interval
   saving        1 - (sensors read) / (sensors read by all-on), i.e. the share of sensor readings saved
-  audit loss    mean log2 q(y | all sensors) - log2 q(y | agent) per audited window (unclipped)
+  audit loss    mean log2 q_all(y) - log2 q_agent(y) per audited window (unclipped), where q_all is the true all-on
+                trajectory (every sensor read in every window)
   above delta   share of audited windows whose audit loss exceeds delta
   read rate     share of windows in which each sensor is read
 """
@@ -20,12 +21,12 @@ from train_rl import (BatchReplay, StackedClassifier, Actor, load_classifier, cl
 ROOT = base.ROOT
 
 
-def replay(model, cp, records, prior, device, policy=None, delta=0.):
+def replay(model, cp, records, prior, device, policy=None, allow_idle=False, sample=False):
     """Replay the participants `records` together (one classifier). policy=None -> read all sensors every window."""
     B = len(records)
     stack = StackedClassifier([model], device)
     env = BatchReplay(stack, [cp], np.zeros(B, np.int64), records, [prior] * B, device)
-    tally = [dict(audited=0, correct=0, paid=0, windows=0, loss=0., above=0, reads=np.zeros(10)) for _ in range(B)]
+    tally = [dict(audited=0, correct=0, paid=0, windows=0, reads=np.zeros(10), q=np.zeros((len(r["starts"]), 4))) for r in records]
     for t in range(env.T):
         idx = env.active(t)
         if policy is None:
@@ -34,25 +35,23 @@ def replay(model, cp, records, prior, device, policy=None, delta=0.):
             x = env.features(t, idx)
             with torch.no_grad():
                 logits = policy(torch.from_numpy(x).to(device))
-            bits = (logits > 0).float()
+            bits = torch.bernoulli(torch.sigmoid(logits)) if sample else (logits > 0).float()
             off = (bits.sum(1) == 0).nonzero(as_tuple=True)[0]      # never all-off, as in training
-            bits[off, logits[off].argmax(1)] = 1.
+            if not allow_idle:
+                bits[off, logits[off].argmax(1)] = 1.
             codes = (bits.cpu().numpy().astype(np.int64) * POWERS).sum(1)
-        out = env.step(t, idx, codes, need_all=True)
+        out = env.step(t, idx, codes, need_all=False)
         valid = env.valid[idx, t]
         label = np.where(valid, env.label[idx, t], 0)
-        rows = np.arange(len(idx))
-        gap = np.log2(np.maximum(out["full"][rows, label], 1e-7)) - np.log2(np.maximum(out["current"][rows, label], 1e-7))
         for a, b in enumerate(idx):
             r = tally[b]
             r["paid"] += COST[codes[a]]
             r["windows"] += 1
             r["reads"] += BITS[codes[a]]
+            r["q"][t] = out["current"][a]
             if valid[a]:
                 r["audited"] += 1
                 r["correct"] += int(out["current"][a].argmax() == label[a])
-                r["loss"] += float(gap[a])
-                r["above"] += int(gap[a] > delta + 1e-6)
     return tally
 
 
@@ -72,9 +71,12 @@ def main():
     p.add_argument("--deltas", type=float, nargs="+", default=[.05, .1, .15, .2])
     p.add_argument("--split", choices=["test", "validation"], default="test")
     p.add_argument("--device", choices=["auto", "cpu", "cuda"], default="cpu")
+    p.add_argument("--eval-mode", choices=["greedy", "sample"], default="greedy")
+    p.add_argument("--samples", type=int, default=5, help="replays averaged in sample mode")
     args = p.parse_args()
     device = torch.device("cuda" if args.device in ("auto", "cuda") and torch.cuda.is_available() else "cpu")
     torch.set_num_threads(4)
+    torch.manual_seed(0)
     args.out.mkdir(parents=True, exist_ok=True)
     records = extract(args.features)
     rows, reference = [], {}
@@ -94,11 +96,24 @@ def main():
             net = Actor(saved["feature_dim"], saved["hidden"])
             net.load_state_dict(saved["model"])
             net.to(device).eval().requires_grad_(False)
-            tally = replay(model, cp, recs, prior, device, net, delta)
-            for s, r, ref in zip(subjects, tally, reference[k]):
-                rows.append(dict(subject=s, fold=k, delta=delta, audited=r["audited"], correct=r["correct"],
-                                 correct_all_on=ref["correct"], paid=float(r["paid"]), paid_all_on=float(ref["paid"]),
-                                 loss=r["loss"], above=r["above"], reads=r["reads"].tolist(), windows=r["windows"]))
+            sample = args.eval_mode == "sample"
+            allow_idle = saved.get("allow_idle", False)
+            tallies = [replay(model, cp, recs, prior, device, net, allow_idle, sample) for _ in range(args.samples if sample else 1)]
+            for i, (s, rec, ref) in enumerate(zip(subjects, recs, reference[k])):
+                valid = rec["valid"].astype(bool)
+                y = (rec["label"] - 1)[valid]
+                w = np.flatnonzero(valid)
+                parts = []
+                for tally in tallies:
+                    r = tally[i]
+                    gap = np.log2(np.maximum(ref["q"][w, y], 1e-7)) - np.log2(np.maximum(r["q"][w, y], 1e-7))
+                    parts.append(dict(correct=r["correct"], paid=float(r["paid"]), loss=float(gap.sum()),
+                                      above=int((gap > delta + 1e-6).sum()), reads=r["reads"]))
+                mean = lambda key: np.mean([q[key] for q in parts], 0)
+                rows.append(dict(subject=s, fold=k, delta=delta, audited=tallies[0][i]["audited"], correct=float(mean("correct")),
+                                 correct_all_on=ref["correct"], paid=float(mean("paid")), paid_all_on=float(ref["paid"]),
+                                 loss=float(mean("loss")), above=float(mean("above")), reads=mean("reads").tolist(),
+                                 windows=tallies[0][i]["windows"]))
         print(f"fold {k} done", flush=True)
     (args.out / "rows.json").write_text(json.dumps(rows, indent=2))
     n = len({r["subject"] for r in rows})

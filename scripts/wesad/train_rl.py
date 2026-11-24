@@ -182,6 +182,7 @@ class StackedPolicy(nn.Module):
 
 
 ALL = 1023
+MAX_AGE = 256     # age features are log1p(age in windows) / log1p(MAX_AGE)
 
 
 class BatchReplay:
@@ -200,7 +201,7 @@ class BatchReplay:
         self.belief = np.stack(priors).astype(np.float32)
         self.previous = np.zeros((B, 10), bool)
         self.seen = np.zeros((B, 10), bool)
-        self.times = np.zeros((B, 10))
+        self.last = np.zeros((B, 10), np.int64)     # window index of the last read of each sensor
         self.sums = [np.zeros((B, d), np.float64) for d in dims]
         self.counts = np.zeros((B, 10), np.int64)
         self.ctx = torch.zeros(B, CONTEXT - 1, 32, device=self.device)
@@ -234,14 +235,12 @@ class BatchReplay:
         return np.flatnonzero(self.lengths > t)
 
     def features(self, t, idx):
-        start = self.starts[idx, t]
-        seen = self.seen[idx]
-        ages = np.where(seen, np.clip(start[:, None] - self.times[idx], 0, 3600), 3600)
+        ages = np.where(self.seen[idx], t - self.last[idx], t + 1)     # age = t - u(t), never read: u = -1
         belief = self.belief[idx]
         entropy = -(belief * np.log(np.maximum(belief, 1e-6))).sum(1) / np.log(4)
         return np.concatenate([
             belief, entropy[:, None], self.previous[idx].astype(np.float32),
-            (np.log1p(ages) / np.log(3601)).astype(np.float32),
+            (np.log1p(ages) / np.log1p(MAX_AGE)).astype(np.float32),
         ], 1).astype(np.float32)
 
     @torch.inference_mode()
@@ -283,7 +282,7 @@ class BatchReplay:
             if sel.any():
                 self.sums[j][idx[sel]] += raw[j][sel]
                 self.counts[idx[sel], j] += 1
-        self.times[idx] = np.where(bits & update[:, None], (self.starts[idx, t] + SECONDS)[:, None], self.times[idx])
+        self.last[idx] = np.where(bits & update[:, None], t, self.last[idx])
         self.seen[idx] = self.seen[idx] | (bits & update[:, None])
         self.belief[idx] = current
         fresh_frame = fused[:A]
@@ -350,7 +349,16 @@ def classifiers(args, records, fold):
     if [len(splits[s]) for s in ["train", "validation", "test"]] != [9, 3, 3]:
         raise ValueError("Expected 9/3/3 participant split")
     prior = class_prior(records, splits["train"])
-    return checkpoint, path, lambda subject: (checkpoint, model, prior)
+    inner = {}
+    if args.crossfit:
+        for j in range(3):
+            cp_j, model_j = load_classifier(args.classifiers / f"fold_{fold}/inner_{j}/best_model.pt")
+            prior_j = class_prior(records, cp_j["splits"]["train"])
+            for s in cp_j["splits"]["test"]:
+                inner[s] = (cp_j, model_j, prior_j)
+        if set(inner) != set(splits["train"]):
+            raise ValueError("Inner classifiers do not cover the training participants of this fold")
+    return checkpoint, path, lambda subject: inner.get(subject, (checkpoint, model, prior))
 
 
 class Registry:
@@ -384,7 +392,16 @@ def sufficiency_loss(current, full, label):
     return np.log2(np.maximum(full[rows, label], 1e-7)) - np.log2(np.maximum(current[rows, label], 1e-7))
 
 
-def rollout(policies, stack, registry, spec, greedy, args, device):
+def trajectory_reference(stack, registry, spec, device):
+    env = BatchReplay(stack, registry.cps, spec["midx"], spec["records"], spec["priors"], device)
+    ref = np.zeros((env.B, env.T, 4), np.float32)
+    for t in range(env.T):
+        idx = env.active(t)
+        ref[idx, t] = env.step(t, idx, np.full(len(idx), ALL, np.int64), need_all=False)["current"]
+    return ref
+
+
+def rollout(policies, stack, registry, spec, greedy, args, device, fixed=None):
     env = BatchReplay(stack, registry.cps, spec["midx"], spec["records"], spec["priors"], device)
     E, T = env.B, env.T
     run_t = torch.from_numpy(spec["run"]).to(device)
@@ -397,16 +414,24 @@ def rollout(policies, stack, registry, spec, greedy, args, device):
         x = env.features(t, idx)
         with torch.no_grad():
             logits, value = policies(torch.from_numpy(x).to(device), run_t[torch.from_numpy(idx).to(device)])
-            bits = (logits > 0).float() if greedy else torch.bernoulli(torch.sigmoid(logits))
+            if fixed is not None:
+                rr = spec["run"][idx]
+                c = np.where(t % fixed["period"][rr] == 0, fixed["code"][rr], 0)
+                bits = torch.from_numpy(BITS[c].astype(np.float32)).to(device)
+            elif greedy:
+                bits = (logits > 0).float()
+            else:
+                bits = torch.bernoulli(torch.sigmoid(logits))
             off = (bits.sum(1) == 0).nonzero(as_tuple=True)[0]  
-            bits[off, logits[off].argmax(1)] = 1.
+            if not args.allow_idle:
+                bits[off, logits[off].argmax(1)] = 1.
             logp = Bernoulli(logits=logits).log_prob(bits).sum(-1)
         bits_np = bits.cpu().numpy()
         codes = (bits_np.astype(np.int64) * POWERS).sum(1)
-        out = env.step(t, idx, codes, need_all=True)
+        out = env.step(t, idx, codes, need_all=False)
         valid = env.valid[idx, t]
         label = np.where(valid, env.label[idx, t], 0)
-        current, full = out["current"], out["full"]
+        current, full = out["current"], spec["ref"][idx, t]
         l = np.clip(sufficiency_loss(current, full, label), 0., args.loss_clip) * valid
         buf["obs"][t, idx] = x
         buf["act"][t, idx] = bits_np
@@ -444,8 +469,10 @@ def gae(buf, lam_env, gamma, lam_gae):
     return advantage, advantage + val
 
 
-def ppo_update(policies, optimizers, buf, spec, lam, args, device):
+def ppo_update(policies, optimizers, buf, spec, lam, args, device, train_actor=True):
     R = policies.size
+    if not train_actor:
+        optimizers = optimizers[1:]
     adv, ret = gae(buf, lam[spec["run"]], args.gamma, args.gae)
     keep = buf["alive"]
     rid_np = np.broadcast_to(spec["run"][None], keep.shape)[keep]
@@ -468,6 +495,8 @@ def ppo_update(policies, optimizers, buf, spec, lam, args, device):
             a = adv_t[ix]
             surrogate = torch.min(ratio * a, ratio.clamp(1 - args.clip, 1 + args.clip) * a)
             actor_loss = -surrogate - args.entropy * dist.entropy().sum(-1)       
+            if not train_actor:
+                actor_loss = actor_loss.detach()
             critic_loss = .5 * (value - ret_t[ix]).square()
             counts = torch.bincount(rid[ix], minlength=R).clamp_min(1)
             loss = (torch.zeros(R, device=device).index_add_(0, rid[ix], actor_loss) / counts).sum() \
@@ -475,7 +504,7 @@ def ppo_update(policies, optimizers, buf, spec, lam, args, device):
             for optimizer in optimizers:
                 optimizer.zero_grad()
             loss.backward()
-            for group in (policies.group("actor"), policies.group("critic")):     
+            for group in ((policies.group("actor"),) if train_actor else ()) + (policies.group("critic"),):     
                 squares = torch.zeros(R, device=device)
                 for p in group:
                     squares += p.grad.pow(2).flatten(1).sum(1)
@@ -484,6 +513,56 @@ def ppo_update(policies, optimizers, buf, spec, lam, args, device):
                     p.grad.mul_(scale.view(-1, *([1] * (p.dim() - 1))))
             for optimizer in optimizers:
                 optimizer.step()
+
+
+def evaluate_policy(policies, stack, registry, spec, R, args, device):
+    n = args.eval_samples if args.eval_mode == "sample" else 1
+    stats = [run_stats(rollout(policies, stack, registry, spec, args.eval_mode == "greedy", args, device), spec, R)
+             for _ in range(n)]
+    return {k: np.mean([s[k] for s in stats], 0) for k in stats[0]}
+
+
+def fixed_policies(path, runs):
+    picks = {(p["fold"], round(s["delta"], 6)): p for s in json.loads(Path(path).read_text()) for p in s["picks"]}
+    missing = [(f, d) for f, d in runs if (f, round(d, 6)) not in picks]
+    if missing:
+        raise ValueError(f"No fixed policy in {path} for (fold, delta) {missing}")
+    chosen = [picks[f, round(d, 6)] for f, d in runs]
+    return dict(code=np.array([p["code"] for p in chosen], np.int64), period=np.array([p["period"] for p in chosen], np.int64))
+
+
+def warm_start(policies, stack, registry, spec, fixed, args, device):
+    """Behaviour-clone the actor of every run from its fixed (offline-sweep) policy on the training episodes."""
+    buf = rollout(policies, stack, registry, spec, True, args, device, fixed)
+    keep = buf["alive"]
+    rid_np = np.broadcast_to(spec["run"][None], keep.shape)[keep]
+    obs = torch.from_numpy(buf["obs"][keep]).to(device)
+    act = torch.from_numpy(buf["act"][keep]).to(device)
+    target = act * (1 - 2 * args.warm_soft) + args.warm_soft
+    rid = torch.from_numpy(rid_np).to(device)
+    R = policies.size
+    members = [torch.from_numpy(np.flatnonzero(rid_np == r)).to(device) for r in range(R)]
+    chunks = [max(1, -(-len(m) // args.minibatch)) for m in members]
+    optimizer = torch.optim.Adam(policies.group("actor"), lr=1e-3)
+    for _ in range(args.warm_epochs):
+        orders = [m[torch.randperm(len(m), device=device)] for m in members]
+        for k in range(max(chunks)):
+            ix = torch.cat([orders[r][(k % chunks[r]) * args.minibatch:((k % chunks[r]) + 1) * args.minibatch]
+                            for r in range(R)])
+            logits, _ = policies(obs[ix], rid[ix])
+            bce = F.binary_cross_entropy_with_logits(logits, target[ix], reduction="none").sum(-1)
+            counts = torch.bincount(rid[ix], minlength=R).clamp_min(1)
+            loss = (torch.zeros(R, device=device).index_add_(0, rid[ix], bce) / counts).sum()
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+    agree = np.zeros(len(rid_np))
+    with torch.no_grad():
+        for i in range(0, len(rid_np), 4096):
+            logits, _ = policies(obs[i:i + 4096], rid[i:i + 4096])
+            agree[i:i + 4096] = ((logits > 0).float() == act[i:i + 4096]).float().mean(1).cpu().numpy()
+    per_run = np.bincount(rid_np, weights=agree, minlength=R) / np.maximum(np.bincount(rid_np, minlength=R), 1)
+    print("warm start: agreement with the fixed policy per run " + " ".join(f"{a:.3f}" for a in per_run), flush=True)
 
 
 def train_all(args, records, device):
@@ -498,8 +577,14 @@ def train_all(args, records, device):
     train_spec = make_spec(runs, folds_info, "train", records, registry)
     val_spec = make_spec(runs, folds_info, "validation", records, registry)
     stack = StackedClassifier(registry.models, device)
+    for spec in (train_spec, val_spec):
+        spec["ref"] = trajectory_reference(stack, registry, spec, device)
     torch.manual_seed(args.seed)
     policies = StackedPolicy([(torch.manual_seed(args.seed + f), Policy(hidden=args.hidden))[1] for f, _ in runs], device)
+    fixed = None
+    if args.warm_start:
+        fixed = fixed_policies(args.warm_start, runs)
+        warm_start(policies, stack, registry, train_spec, fixed, args, device)
     optimizers = [torch.optim.Adam(policies.group("actor"), lr=args.lr),
                   torch.optim.Adam(policies.group("critic"), lr=args.critic_lr)]
     lam = np.full(R, args.lambda0)
@@ -510,15 +595,16 @@ def train_all(args, records, device):
     print(f"{R} runs {[(f, d) for f, d in runs]} | {len(registry.models)} classifiers | {len(train_spec['run'])} training "
           f"episodes in lockstep | device {device}", flush=True)
 
-    for iteration in range(1, args.iterations + 1):
+    for iteration in range(0 if fixed is not None else 1, args.iterations + 1):
         buf = rollout(policies, stack, registry, train_spec, False, args, device)
         stats = run_stats(buf, train_spec, R)
-        ppo_update(policies, optimizers, buf, train_spec, lam, args, device)
-        lam = np.clip(lam + args.dual_lr * (stats["mean_loss"] - deltas), 0., args.lambda_max)
+        if iteration > 0:
+            ppo_update(policies, optimizers, buf, train_spec, lam, args, device, fixed is None or iteration > args.critic_warmup)
+            lam = np.clip(lam + args.dual_lr * (stats["mean_loss"] - deltas / args.train_margin), 0., args.lambda_max)
         rows = [dict(iteration=iteration, lam=float(lam[r]), **{f"train_{k}": float(v[r]) for k, v in stats.items()})
                 for r in range(R)]
         if iteration % args.eval_every == 0 or iteration == args.iterations:
-            vstats = run_stats(rollout(policies, stack, registry, val_spec, True, args, device), val_spec, R)
+            vstats = evaluate_policy(policies, stack, registry, val_spec, R, args, device)
             for r, (fold, delta) in enumerate(runs):
                 val = {k: float(v[r]) for k, v in vstats.items()}
                 rows[r].update({f"val_{k}": v for k, v in val.items()})
@@ -530,9 +616,10 @@ def train_all(args, records, device):
                     torch.save(dict(model=policies.state(r), delta=delta, lam=float(lam[r]), iteration=iteration,
                                     hidden=args.hidden, feature_dim=FEATURES, loss_clip=args.loss_clip,
                                     splits=folds_info[fold]["splits"], classifier_sha256=folds_info[fold]["sha"],
-                                    validation=val, history_only=True), folders[r] / "best_policy.pt")
+                                    validation=val, history_only=True, allow_idle=args.allow_idle,
+                                    crossfit=args.crossfit), folders[r] / "best_policy.pt")
                 print(f"  it {iteration} fold {fold} delta {delta:g}: lambda {lam[r]:.2f} | train acc {stats['accuracy'][r]:.3f} "
-                      f"cost {stats['cost_fraction'][r]:.2f} loss {stats['mean_loss'][r]:.3f} | val (greedy) acc {val['accuracy']:.3f} "
+                      f"cost {stats['cost_fraction'][r]:.2f} loss {stats['mean_loss'][r]:.3f} | val ({args.eval_mode}) acc {val['accuracy']:.3f} "
                       f"cost {val['cost_fraction']:.2f} loss {val['mean_loss']:.3f}{'  *' if improved else ''}", flush=True)
         for r in range(R):
             history[r].append(rows[r])
@@ -556,7 +643,7 @@ def main():
     p.add_argument("--gamma", type=float, default=.95)
     p.add_argument("--gae", type=float, default=.9)
     p.add_argument("--clip", type=float, default=.2)
-    p.add_argument("--entropy", type=float, default=.01)
+    p.add_argument("--entropy", type=float, default=.001)
     p.add_argument("--ppo-epochs", type=int, default=4)
     p.add_argument("--minibatch", type=int, default=256)
     p.add_argument("--lambda0", type=float, default=1.)
@@ -567,7 +654,18 @@ def main():
     p.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto",
                    help="all folds and deltas run as one large batch, which is where the GPU pays off")
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--train-margin", type=float, default=1., help="g: the dual update drives the training loss to delta / g")
+    p.add_argument("--allow-idle", action="store_true", help="a window may read no sensor (default: one is always forced on)")
+    p.add_argument("--eval-mode", choices=["greedy", "sample"], default="greedy", help="how validation picks actions")
+    p.add_argument("--eval-samples", type=int, default=5, help="validation rollouts averaged in sample mode")
+    p.add_argument("--warm-start", type=Path, default=None, help="summary.json of offline_sweep.py; clone its fixed policy first")
+    p.add_argument("--warm-epochs", type=int, default=100)
+    p.add_argument("--warm-soft", type=float, default=.02, help="label softening of the cloned actions")
+    p.add_argument("--critic-warmup", type=int, default=5, help="iterations that train only the critic after a warm start")
+    p.add_argument("--crossfit", action="store_true", help="serve each training participant by an inner classifier that never saw it")
     args = p.parse_args()
+    if args.warm_start:
+        args.allow_idle = True
     torch.set_num_threads(4)
     device = torch.device("cuda" if args.device in ("auto", "cuda") and torch.cuda.is_available() else "cpu")
     args.out.mkdir(parents=True, exist_ok=True)
